@@ -6,6 +6,20 @@ import streamlit as st
 from datetime import datetime, timezone
 from utils.auth import get_supabase_client, get_current_user, get_current_user_email
 from utils.ui import now_kst
+from utils.fin import merge_month
+
+PAGE = 1000  # Supabase 가 한 번에 돌려주는 최대 행 수 (B9)
+
+
+def _fetch_all(make_query) -> list:
+    """1000행씩 나눠 끝까지 읽는다 (B9: 예전엔 1000행에서 잘렸다). id 순서로 받아 쪽이 겹치거나 빠지지 않게 한다."""
+    rows, start = [], 0
+    while True:
+        part = make_query().order("id").range(start, start + PAGE - 1).execute().data or []
+        rows += part
+        if len(part) < PAGE:
+            return rows
+        start += PAGE
 
 CATEGORIES = ["외식비", "식비", "생필품비", "간식비", "준영점심", "아가 식비", "아가 생필품비", "아가 용품/의류비", "아가 병원/의료비", "아가 활동/교육비", "의료비", "문화비", "경조비"]
 
@@ -113,19 +127,15 @@ def _uid():
 
 def get_transactions(year: int, month: int) -> list:
     client = get_supabase_client()
-    res = (client.table("transactions").select("*")
-           .eq("year", year).eq("month", month)
-           .neq("category", "기타 수입")
-           .order("day").execute())
-    return res.data or []
+    rows = _fetch_all(lambda: client.table("transactions").select("*")
+                      .eq("year", year).eq("month", month).neq("category", "기타 수입"))
+    return sorted(rows, key=lambda r: r.get("day") or 0)
 
 def get_other_incomes(year: int, month: int) -> list:
     client = get_supabase_client()
-    res = (client.table("transactions").select("*")
-           .eq("year", year).eq("month", month)
-           .eq("category", "기타 수입")
-           .order("created_at").execute())
-    return res.data or []
+    rows = _fetch_all(lambda: client.table("transactions").select("*")
+                      .eq("year", year).eq("month", month).eq("category", "기타 수입"))
+    return sorted(rows, key=lambda r: r.get("created_at") or "")
 
 
 def insert_transaction(year: int, month: int, day: int, amount: int,
@@ -260,13 +270,21 @@ def get_investments(year: int, month: int) -> list:
 
 
 def upsert_investment(year: int, month: int, owner: str, account_type: str, principal: int, amount: int) -> bool:
+    """B5: 같은 달·사람·계좌 행이 이미 있으면 누가 로그인했든 그 행을 고친다.
+    예전엔 로그인한 사람 id 로 upsert 해서, 다른 가족이 저장하면 행이 하나 더 생겨 합계가 2배가 될 수 있었다."""
     try:
-        get_supabase_client().table("investments").upsert({
-            "user_id": _uid(), "year": year, "month": month,
-            "owner": owner, "account_type": account_type,
-            "principal": principal, "amount": amount,
-        }, on_conflict="user_id,year,month,owner,account_type").execute()
-
+        client = get_supabase_client()
+        found = (client.table("investments").select("id")
+                 .eq("year", year).eq("month", month)
+                 .eq("owner", owner).eq("account_type", account_type).execute().data or [])
+        if found:
+            client.table("investments").update({"principal": principal, "amount": amount})                 .eq("id", found[0]["id"]).execute()
+        else:
+            client.table("investments").insert({
+                "user_id": _uid(), "year": year, "month": month,
+                "owner": owner, "account_type": account_type,
+                "principal": principal, "amount": amount,
+            }).execute()
         return True
     except Exception as e:
         st.error(f"저장 실패: {e}")
@@ -283,11 +301,20 @@ def _utility_total(utility: dict) -> int:
     return sum((utility.get(f) or 0) for f in UTILITY_FIELDS)
 
 
+def _prev_ym(year: int, month: int) -> tuple:
+    return (year, month - 1) if month > 1 else (year - 1, 12)
+
+
 def get_monthly_summary(year: int, month: int) -> dict:
-    income   = get_monthly_income(year, month)
+    py, pm = _prev_ym(year, month)
+    income_raw  = get_monthly_income(year, month)
+    fixed_raw   = get_fixed_costs(year, month)
+    utility_raw = get_utility_costs(year, month)
+    # B7: 재무현황과 똑같이, 이번 달에 없는 항목은 전월 값(예상치)으로 채워 계산한다.
+    income  = merge_month(income_raw, get_monthly_income(py, pm))[0]
+    fixed   = merge_month(fixed_raw, get_fixed_costs(py, pm))[0]
+    utility = merge_month(utility_raw, get_utility_costs(py, pm))[0]
     txns     = get_transactions(year, month)
-    fixed    = get_fixed_costs(year, month)
-    utility  = get_utility_costs(year, month)
     invests  = get_investments(year, month)
     other_incomes = get_other_incomes(year, month)
 
@@ -319,9 +346,9 @@ def get_monthly_summary(year: int, month: int) -> dict:
         "total_investment": total_investment,
         "total_principal": total_principal,
         "investments":     invests,
-        "income_detail":   income,
-        "fixed_detail":    fixed,
-        "utility_detail":  utility,
+        "income_detail":   income_raw,   # 확정 여부 확인용 원본
+        "fixed_detail":    fixed_raw,
+        "utility_detail":  utility_raw,
     }
 
 # ─── Investment Stocks (주식 종목) ────────────────────────
@@ -337,8 +364,9 @@ def get_all_investment_stocks(investment_ids: list) -> list:
     if not investment_ids:
         return []
     try:
-        res = get_supabase_client().table("investment_stocks").select("*").in_("investment_id", investment_ids).order("valuation", desc=True).execute()
-        return res.data or []
+        c = get_supabase_client()
+        rows = _fetch_all(lambda: c.table("investment_stocks").select("*").in_("investment_id", investment_ids))
+        return sorted(rows, key=lambda r: -(r.get("valuation") or 0))
     except Exception as e:
         print(f"Error fetching all stocks: {e}")
         return []
@@ -459,8 +487,7 @@ def get_yearly_cash_assets(year: int) -> dict:
         yearly_data[m] = {"target": goals.get(m, 0), "principal": 0, "evaluation": 0}
         
     try:
-        inv_res = client.table("investments").select("*").eq("year", year).execute()
-        invs = inv_res.data or []
+        invs = _fetch_all(lambda: client.table("investments").select("*").eq("year", year))
         stocks = _all_stocks_for(invs)
         for m in yearly_data:
             month_invs = [i for i in invs if i.get("month") == m]
@@ -479,8 +506,7 @@ def get_all_cash_assets(start_year: int = 2026, start_month: int = 5) -> list:
     # 1. 모든 목표 데이터 조회
     goals_dict = {}
     try:
-        goals_res = client.table("monthly_goals").select("*").execute()
-        for g in (goals_res.data or []):
+        for g in _fetch_all(lambda: client.table("monthly_goals").select("*")):
             y, m = g["year"], g["month"]
             if y > start_year or (y == start_year and m >= start_month):
                 goals_dict[(y, m)] = g.get("target_amount") or 0
@@ -491,8 +517,7 @@ def get_all_cash_assets(start_year: int = 2026, start_month: int = 5) -> list:
     cash_accounts = INVESTMENT_ACCOUNTS.get("현금성 자산", [])
     inv_dict = {}
     try:
-        inv_res = client.table("investments").select("*").execute()
-        invs = [i for i in (inv_res.data or [])
+        invs = [i for i in _fetch_all(lambda: client.table("investments").select("*"))
                 if i.get("year") > start_year or (i.get("year") == start_year and i.get("month") >= start_month)]
         stocks = _all_stocks_for(invs)
         by_month = {}
@@ -508,9 +533,8 @@ def get_all_cash_assets(start_year: int = 2026, start_month: int = 5) -> list:
     # 3. 데이터 결합 (마감된 마지막 달까지만 원금/평가액 표시, 가로축은 전체 목표 기간)
     latest_closed = None
     try:
-        income_res = client.table("monthly_income").select("year, month, confirmed_fields").execute()
         closed_dates = []
-        for inc in (income_res.data or []):
+        for inc in _fetch_all(lambda: client.table("monthly_income").select("id, year, month, confirmed_fields")):
             cf = inc.get("confirmed_fields") or []
             if "investments_closed" in cf:
                 closed_dates.append((inc["year"], inc["month"]))
@@ -561,19 +585,19 @@ def get_all_household_trends(start_year: int = 2026, start_month: int = 5) -> li
     client = get_supabase_client()
     
     # 1. 모든 월 데이터 한번에 조회
-    txns_res = client.table("transactions").select("*").execute()
-    inc_res = client.table("monthly_income").select("*").execute()
-    fixed_res = client.table("fixed_costs").select("*").execute()
-    util_res = client.table("utility_costs").select("*").execute()
-    
+    txns_all = _fetch_all(lambda: client.table("transactions").select("*"))
+    inc_all = _fetch_all(lambda: client.table("monthly_income").select("*"))
+    fixed_all = _fetch_all(lambda: client.table("fixed_costs").select("*"))
+    util_all = _fetch_all(lambda: client.table("utility_costs").select("*"))
+
     txns_by_m = {}
-    for t in (txns_res.data or []):
+    for t in txns_all:
         key = (t["year"], t["month"])
         txns_by_m.setdefault(key, []).append(t)
         
-    inc_by_m = { (r["year"], r["month"]): r for r in (inc_res.data or []) }
-    fixed_by_m = { (r["year"], r["month"]): r for r in (fixed_res.data or []) }
-    util_by_m = { (r["year"], r["month"]): r for r in (util_res.data or []) }
+    inc_by_m = { (r["year"], r["month"]): r for r in inc_all }
+    fixed_by_m = { (r["year"], r["month"]): r for r in fixed_all }
+    util_by_m = { (r["year"], r["month"]): r for r in util_all }
     
     now = now_kst()
     # 끝 달: 이번 달까지 (B2: 예전엔 2026-09 고정이라 10월부터 추이가 안 나왔다)
@@ -587,10 +611,12 @@ def get_all_household_trends(start_year: int = 2026, start_month: int = 5) -> li
         else:
             is_future = False
             
-        income = inc_by_m.get(key, {})
+        pkey = _prev_ym(y, m)
+        # B7: 대시보드·재무현황과 같은 값 (이번 달에 없는 항목은 전월 값)
+        income = merge_month(inc_by_m.get(key, {}), inc_by_m.get(pkey, {}))[0]
         txns = txns_by_m.get(key, [])
-        fixed = fixed_by_m.get(key, {})
-        utility = util_by_m.get(key, {})
+        fixed = merge_month(fixed_by_m.get(key, {}), fixed_by_m.get(pkey, {}))[0]
+        utility = merge_month(util_by_m.get(key, {}), util_by_m.get(pkey, {}))[0]
         
         other_inc_sum = sum(t.get("amount", 0) for t in txns if t.get("category") == "기타 수입")
         total_income = ((income.get("junyoung_salary") or 0) + (income.get("junyoung_bonus") or 0) +

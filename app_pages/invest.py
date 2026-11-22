@@ -9,6 +9,7 @@ import streamlit as st
 
 from utils.auth import get_current_user
 from utils.currency import get_usd_krw_rate
+from utils.fin import confirmed_fields as expand_confirmed
 from utils.db import (
     INVESTMENT_ACCOUNTS, get_investments, upsert_investment, get_monthly_income, upsert_monthly_income,
     get_all_investment_stocks, replace_investment_stocks, copy_previous_month_investments,
@@ -37,7 +38,9 @@ year, month = page_header("투자현황")
 # ── 마감 (지난 달만) ──────────────────────────────────────
 is_past_month = (year, month) < (now.year, now.month)
 inc = get_monthly_income(year, month)
-confirmed_fields = (inc.get("confirmed_fields") or []) if inc else []  # NULL 도 빈 목록으로 (B13)
+# B12: 예전 '시스템' 자동 입력 행은 목록이 비어 있어도 모든 항목이 확정이다. 마감 표시를 더할 때
+#      그 확정을 목록으로 풀어 써 두지 않으면, 마감 뒤 재무현황의 확정이 모두 '예상'으로 바뀐다.
+confirmed_fields = expand_confirmed(inc)  # NULL 도 빈 목록으로 (B13)
 is_closed = "investments_closed" in confirmed_fields
 
 if is_past_month:
@@ -67,9 +70,12 @@ all_stocks = get_all_investment_stocks([i["id"] for i in invests])
 inv_map = {(i["owner"], i["account_type"]): {"amount": i.get("amount", 0), "principal": i.get("principal", 0)}
            for i in invests}
 
-# 계좌·종목 기준으로 묶기. 달러 예수금은 지금 환율로 원화 환산.
+# 계좌·종목 기준으로 묶기.
+# B10: 달러 예수금은 저장된 원화 금액을 그대로 쓴다 (예전엔 오늘 환율로 다시 계산해 지난 달 값이 바뀌었다).
+#      원화 금액이 없을 때만 오늘 환율로 환산하고, 환율을 못 받으면 환산하지 않는다 (예전엔 1,350원 고정).
 stock_map = {}
-usd_rate = get_usd_krw_rate()
+usd_rate = None
+usd_missing = False
 inv_by_id = {i["id"]: i for i in invests}
 for s in all_stocks:
     inv = inv_by_id.get(s["investment_id"])
@@ -79,8 +85,13 @@ for s in all_stocks:
     qty, principal, valuation = s.get("quantity", 0), s.get("principal", 0), s.get("valuation", 0)
     if name == "예수금(현금)":
         name = "예수금(원화)"
-    if acc == "총 예수금" and name == "예수금(달러)":
-        valuation = principal = float(qty) * usd_rate
+    if acc == "총 예수금" and name == "예수금(달러)" and not (principal or valuation) and qty:
+        if usd_rate is None:
+            usd_rate = get_usd_krw_rate()
+        if usd_rate:
+            valuation = principal = float(qty) * usd_rate
+        else:
+            usd_missing = True
     d = stock_map.setdefault((acc, name), {"jy_p": 0, "jy_a": 0, "ji_p": 0, "ji_a": 0, "jy_qty": 0.0, "ji_qty": 0.0})
     pre = "jy" if owner == "준영" else "ji"
     d[f"{pre}_p"] += principal
@@ -100,6 +111,10 @@ for owner, pre in (("준영", "jy"), ("지윤", "ji")):
         for i in invests:
             if i["owner"] == owner and i["account_type"] == acc:
                 i["principal"], i["amount"] = sums["p"], sums["a"]
+
+
+if usd_missing:
+    st.caption(":material/currency_exchange: 환율을 받지 못해 원화 금액이 없는 달러 예수금은 0원으로 보여요.")
 
 
 def calc_pnl(principal, amount):
@@ -208,7 +223,6 @@ for s in all_stocks:
 
 SKIP_STOCK_NAMES = {"예수금(원화)", "예수금(달러)", "예수금(현금)", "예수금", "보유금액", "주택청약", "청년도약"}
 STOCK_INPUT_ACCOUNTS = ["총 예수금", "중개형ISA", "IRP", "KB", "TOSS", "업비트"]  # 종목 입력 계좌
-PRINCIPAL_ONLY_ACCOUNTS = ["총 예수금", "CMA", "청년도약"]
 
 
 def _stock_sort_key(s):
@@ -311,8 +325,6 @@ def _sf(v, d=0.0) -> float:
     except: return d
 
 def _render_stock_editor(owner: str, sel_acc: str):
-    from utils.stock_price import get_current_price
-
     st.caption("원금과 평가수익을 입력하고 저장해 주세요. 불필요한 내역을 삭제하려면 표 왼쪽 끝을 클릭해 행을 선택한 뒤, 키보드 Delete 키를 누르시거나 우측 상단의 휴지통 아이콘을 누르시면 됩니다.")
 
     inv = next((i for i in invests if i["owner"] == owner and i["account_type"] == sel_acc), None)
@@ -419,17 +431,24 @@ def _render_stock_editor(owner: str, sel_acc: str):
 def _render_principal_editor(owner: str, sel_acc: str):
     """원금만 입력하는 계좌용 에디터 (CMA, 청년도약, 주택청약, IRP 등)"""
     inv = next((i for i in invests if i["owner"] == owner and i["account_type"] == sel_acc), None)
-    tot_p = int(inv.get("principal", 0)) if inv else 0
+    tot_p = int(inv.get("principal", 0) or 0) if inv else 0
+    tot_a = int(inv.get("amount", 0) or 0) if inv else 0
 
-    st.caption(f"**{sel_acc}** 계좌의 현재 납입(원금) 금액을 입력하세요.")
-    new_p = st.number_input(
-        "원금 (₩)", value=tot_p, step=10000,
-        key=f"prin_{owner}_{sel_acc}", disabled=is_closed, format="%d"
-    )
+    st.caption(f"**{sel_acc}** 계좌의 원금(납입액)과 평가액을 입력하세요. 이자가 없으면 평가액은 원금과 같게 두세요.")
+    c1, c2 = st.columns(2)
+    new_p = c1.number_input("원금 (₩)", value=tot_p, step=10000,
+                            key=f"prin_{owner}_{sel_acc}", disabled=is_closed, format="%d")
+    new_a = c2.number_input("평가액 (₩)", value=tot_a, step=10000,
+                            key=f"amt_{owner}_{sel_acc}", disabled=is_closed, format="%d",
+                            help="원금과 평가액이 같던 계좌는 평가액을 안 고치면 원금을 따라갑니다")
     if st.button("💾 저장", key=f"save_prin_{owner}_{sel_acc}",
                  width="stretch", type="primary", disabled=is_closed):
-        upsert_investment(year, month, owner, sel_acc, new_p, new_p)
-        flash(f"{owner} / {sel_acc} 원금을 {new_p:,}원으로 저장했습니다.")
+        # B11: 예전엔 원금만 저장해도 평가액을 원금으로 덮어썼다.
+        #      평가액을 안 고쳤고 원래 원금과 같았던(또는 비었던) 계좌만 원금을 따라가게 한다.
+        if new_a == tot_a and (tot_a == tot_p or not tot_a):
+            new_a = new_p
+        upsert_investment(year, month, owner, sel_acc, int(new_p), int(new_a))
+        flash(f"{owner} / {sel_acc} 원금 {int(new_p):,}원 · 평가액 {int(new_a):,}원으로 저장했습니다.")
         st.rerun()
 
 

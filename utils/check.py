@@ -22,7 +22,7 @@ def load_tables(client) -> dict:
     for t in TABLES:
         rows, start = [], 0
         while True:
-            part = client.table(t).select("*").range(start, start + 999).execute().data or []
+            part = client.table(t).select("*").order("id").range(start, start + 999).execute().data or []
             rows += part
             if len(part) < 1000:
                 break

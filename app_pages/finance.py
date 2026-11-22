@@ -49,6 +49,11 @@ cat_sum = {}
 for t in txns:
     cat_sum[t.get("category", "기타")] = cat_sum.get(t.get("category", "기타"), 0) + int(t.get("amount", 0) or 0)
 var_groups = [(name, [(c, cat_sum.get(c, 0)) for c in cats]) for name, cats in VARIABLE_GROUPS]
+# 목록에 없는 가계부 카테고리는 '기타'로 모아 대시보드 변동지출과 합계를 맞춘다 (B8)
+_known = {c for _, cats in VARIABLE_GROUPS for c in cats}
+_etc = sorted(((c, v) for c, v in cat_sum.items() if c not in _known), key=lambda x: -x[1])
+if _etc:
+    var_groups.append(("기타", _etc))
 var_group_tot = {name: sum(v for _, v in items) for name, items in var_groups}
 total_variable = total_utility + sum(var_group_tot.values())
 investable = livable - total_variable
