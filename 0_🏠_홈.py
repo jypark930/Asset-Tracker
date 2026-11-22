@@ -16,6 +16,7 @@ from utils.ui import inject_global_css
 
 inject_global_css()
 
+st.session_state["_auth_done"] = set()   # 로그인 저장 컴포넌트는 실행마다 한 번씩만
 logged_in = is_authenticated() or try_restore_session()
 
 if not logged_in:
