@@ -169,6 +169,39 @@ def delete_transaction(tx_id: str) -> bool:
         return False
 
 
+# ─── 폰 알림 받은 것 (TASK #343) ─────────────────────────
+
+def get_notify_pending() -> list:
+    """폰이 보냈지만 아직 구분을 안 고른 출금 알림"""
+    client = get_supabase_client()
+    rows = _fetch_all(lambda: client.table("notify_inbox").select("*").eq("status", "pending"))
+    return sorted(rows, key=lambda r: (r["year"], r["month"], r["day"], r["hhmm"]))
+
+
+def file_notify(row: dict, category: str) -> bool:
+    """알림 1건을 가계부에 넣고 처리 끝으로 표시"""
+    try:
+        client = get_supabase_client()
+        tx = client.table("transactions").insert({
+            "user_id": _uid(), "year": row["year"], "month": row["month"], "day": row["day"],
+            "amount": row["amount"], "description": row.get("description") or "", "category": category,
+        }).execute().data
+        client.table("notify_inbox").update({"status": "done", "tx_id": tx[0]["id"]}).eq("id", row["id"]).execute()
+        return True
+    except Exception as e:
+        st.error(f"저장 실패: {e}")
+        return False
+
+
+def skip_notify(notify_id: str) -> bool:
+    try:
+        get_supabase_client().table("notify_inbox").update({"status": "skipped"}).eq("id", notify_id).execute()
+        return True
+    except Exception as e:
+        st.error(f"건너뛰기 실패: {e}")
+        return False
+
+
 # ─── Monthly Income (월별 수입) ───────────────────────────
 
 def get_monthly_income(year: int, month: int) -> dict:

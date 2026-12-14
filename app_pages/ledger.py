@@ -9,7 +9,8 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
-from utils.db import CATEGORIES, get_transactions, insert_transaction, update_transaction, delete_transaction
+from utils.db import (CATEGORIES, get_transactions, insert_transaction, update_transaction, delete_transaction,
+                      get_notify_pending, file_notify, skip_notify)
 from utils.ui import page_header, now_kst, prev_of, won, won_short, flash, kpi_card, kpi_grid, delta_text
 
 year, month = page_header("가계부")
@@ -61,6 +62,26 @@ kpi_grid([
              f"{days_passed}일 기준" if days_passed else ""),
     kpi_card(cmp_label, won(prev_same), cd.replace("전월 대비", "이번 달"), cc),
 ])
+
+# ── 폰 알림 중 구분 안 고른 것 (TASK #343) ────────────────
+try:
+    pending = get_notify_pending()
+except Exception:
+    pending = []  # notify_inbox 표가 아직 없는 DB
+if pending:
+    with st.expander(f":material/notifications: 처리 안 된 알림 {len(pending)}건", expanded=True):
+        for p in pending:
+            c1, c2, c3, c4 = st.columns([3, 3, 1, 1], vertical_alignment="center")
+            c1.markdown(f"**{p['month']}/{p['day']} {p['hhmm']}** · {html.escape(p.get('description') or '-')} · {won(p['amount'])}")
+            cat = c2.selectbox("구분", CATEGORIES, index=None, placeholder="구분 고르기",
+                               key=f"nf_cat_{p['id']}", label_visibility="collapsed")
+            if c3.button("기재", key=f"nf_ok_{p['id']}", type="primary", disabled=not cat, width="stretch"):
+                if file_notify(p, cat):
+                    flash(f"{p['month']}/{p['day']} {cat} {won(p['amount'])} 기재했습니다.")
+                    st.rerun()
+            if c4.button("건너뛰기", key=f"nf_skip_{p['id']}", width="stretch"):
+                if skip_notify(p["id"]):
+                    st.rerun()
 
 col_in, col_cal = st.columns([2, 3], gap="medium")
 
