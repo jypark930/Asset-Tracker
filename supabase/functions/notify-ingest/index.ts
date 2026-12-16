@@ -8,6 +8,13 @@ const CATEGORIES = ["외식비", "식비", "생필품비", "간식비", "준영�
 
 const BODY_RE = /^(\S+)님\s+(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2})\s+([\d*\-]+)\s+(.+?)\s+(\S*(입금|출금))\s+([\d,]+)\s+잔액([\d,]+)$/;
 const TITLE_RE = /^(입금|출금)\s+([\d,]+)원$/;
+// 케이뱅크 알림: "출금 4원 홍길동 | MY입출금통장(1234) 잔액 0원"
+const KBANK_RE = /(입금|출금)\s+([\d,]+)원\s+(.+?)\s*\|\s*.+?\(\d{4}\)\s*잔액\s*[\d,]+원/;
+
+// 고정비 규칙: 받는이·거래구분이 맞으면 선택창에서 뭘 골랐든 가계부 대신 재무현황 고정비(fixed_costs) 칸에 적는다.
+const FIXED_RULES = [
+  { who: /^LGU\+/, kind: "지로출금", field: "junyoung_phone", label: "준영 휴대폰" },
+];
 
 function reply(text: string, status = 200) {
   return new Response(text, { status, headers: { "Content-Type": "text/plain; charset=utf-8" } });
@@ -32,14 +39,23 @@ Deno.serve(async (req) => {
   const body = (input.body ?? "").replace(/\s+/g, " ").trim();
   const t = TITLE_RE.exec(title);
   const m = BODY_RE.exec(body);
-  if (!t || !m) return reply("알 수 없는 알림, 기록 안 함");
-  const [, , mm, dd, hh, mi, , whoRaw, kind, dir, amtRaw] = m;
-  const amount = parseInt(amtRaw.replace(/,/g, ""), 10);
-  if (t[1] !== dir || parseInt(t[2].replace(/,/g, ""), 10) !== amount) return reply("제목과 본문이 달라 기록 안 함");
+  const now = new Date(Date.now() + 9 * 3600 * 1000);
+  let mm: string, dd: string, hh: string, mi: string, whoRaw: string, kind: string, dir: string, amount: number;
+  if (t && m) {
+    [, , mm, dd, hh, mi, , whoRaw, kind, dir] = m;
+    amount = parseInt(m[10].replace(/,/g, ""), 10);
+    if (t[1] !== dir || parseInt(t[2].replace(/,/g, ""), 10) !== amount) return reply("제목과 본문이 달라 기록 안 함");
+  } else {
+    // 케이뱅크: 날짜·시간이 알림에 없음 → 받은 때(한국 시각)로 적는다. 제목·내용이 어떻게 나뉘어 와도 읽는다.
+    const k = KBANK_RE.exec(`${title} ${body}`);
+    if (!k) return reply("알 수 없는 알림, 기록 안 함");
+    dir = k[1]; amount = parseInt(k[2].replace(/,/g, ""), 10); whoRaw = k[3]; kind = `케이뱅크${dir}`;
+    mm = String(now.getUTCMonth() + 1); dd = String(now.getUTCDate());
+    hh = String(now.getUTCHours()); mi = String(now.getUTCMinutes()).padStart(2, "0");
+  }
   if (dir === "입금") return reply("입금 알림, 기록 안 함");
 
   // 연도는 알림에 없음 → 받은 날(한국 시각)의 연도. 12월 알림이 1월에 오면 전년도.
-  const now = new Date(Date.now() + 9 * 3600 * 1000);
   const month = parseInt(mm, 10), day = parseInt(dd, 10);
   const year = now.getUTCFullYear() - (month === 12 && now.getUTCMonth() === 0 ? 1 : 0);
   if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return reply("날짜 오류, 기록 안 함");
@@ -52,9 +68,10 @@ Deno.serve(async (req) => {
   const catRaw = (input.category ?? "").trim();
   const skip = input.action === "skip" || catRaw === "건너뛰기";
   const category = skip || catRaw.startsWith("나중에") ? "" : catRaw;
-  if (category && !CATEGORIES.includes(category)) return reply("없는 구분입니다", 400);
+  const fixed = isSelf ? undefined : FIXED_RULES.find((r) => r.who.test(who) && r.kind === kind);
+  if (!fixed && category && !CATEGORIES.includes(category)) return reply("없는 구분입니다", 400);
 
-  const status = isSelf ? "self" : skip ? "skipped" : "pending";
+  const status = isSelf ? "self" : fixed ? "pending" : skip ? "skipped" : "pending";
   const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
   const userId = Deno.env.get("NOTIFY_USER_ID")!;
 
@@ -67,6 +84,31 @@ Deno.serve(async (req) => {
     return reply("저장 실패", 500);
   }
   if (status === "self") return reply("내 계좌 이동, 기재 안 함");
+  if (fixed) {
+    // 그달 행이 있으면 그 칸만 고치고, 없으면 전월 값을 예상치로 옮겨 새 행을 만든다(화면의 '예상'과 같은 값).
+    const stamp = { updated_by: "폰 알림", updated_at: new Date().toISOString() };
+    const { data: cur, error: curErr } = await db.from("fixed_costs").select("id, confirmed_fields, updated_by").eq("year", year).eq("month", month).limit(1);
+    let fcErr = curErr;
+    if (!fcErr && cur!.length) {
+      const cf: string[] = Array.isArray(cur![0].confirmed_fields) ? cur![0].confirmed_fields : [];
+      const patch: Record<string, unknown> = { [fixed.field]: amount, ...stamp };
+      // 예전 '시스템' 행은 모든 칸이 확정으로 읽히므로 그대로 둔다.
+      if (cf.length || cur![0].updated_by !== "시스템") { patch.confirmed_fields = [...new Set([...cf, fixed.field])]; } else { delete patch.updated_by; }
+      fcErr = (await db.from("fixed_costs").update(patch).eq("id", cur![0].id)).error;
+    } else if (!fcErr) {
+      const py = month === 1 ? year - 1 : year, pm = month === 1 ? 12 : month - 1;
+      const { data: prev, error: prevErr } = await db.from("fixed_costs").select("*").eq("year", py).eq("month", pm).limit(1);
+      fcErr = prevErr;
+      if (!fcErr) {
+        const base: Record<string, unknown> = { user_id: userId, ...(prev![0] ?? {}) };
+        for (const k of ["id", "created_at", "updated_at", "updated_by", "confirmed_fields"]) delete base[k];
+        fcErr = (await db.from("fixed_costs").insert({ ...base, year, month, [fixed.field]: amount, confirmed_fields: [fixed.field], ...stamp })).error;
+      }
+    }
+    if (fcErr) return reply("재무현황 저장 실패, 앱에서 직접 넣어 주세요", 500);
+    await db.from("notify_inbox").update({ status: "done" }).eq("id", row.id);
+    return reply(`${month}/${day} ${fixed.label} ${amount.toLocaleString()}원 → 재무현황 고정비에 기재함`);
+  }
   if (status === "skipped") return reply("건너뜀");
   if (!category) return reply(`${who} ${amount.toLocaleString()}원 → 앱 가계부에서 구분을 골라 주세요`);
 
